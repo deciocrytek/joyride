@@ -1,0 +1,1 @@
+Task benchmark adds scrolling, item selection and typing. Compare stage times for live sharing and snapshots, with the timer stopping on a correct submission.

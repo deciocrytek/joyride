@@ -13,6 +13,9 @@
     <application android:label="@string/app_name" android:theme="@style/App"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false" android:dataExtractionRules="@xml/backup" android:usesCleartextTraffic="false">
+        <activity android:name=".BenchmarkActivity" android:exported="false"/>
+        <service android:name=".BenchmarkProjection" android:exported="false"
+            android:foregroundServiceType="mediaProjection"/>
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
@@ -21,6 +24,18 @@
         </activity>
         <activity-alias android:name="${applicationId}.WidgetStart"
             android:targetActivity=".MainActivity" android:exported="false"/>
+        <!-- Keep the assistant component stable across updates. Only System UI can toggle. -->
+        <activity android:name=".AssistantActivity" android:exported="false"
+            android:theme="@style/Assistant" android:taskAffinity="" android:launchMode="singleTask"
+            android:excludeFromRecents="true"/>
+        <activity-alias android:name="${applicationId}.AssistantStart"
+            android:targetActivity=".AssistantActivity" android:exported="true"
+            android:permission="android.permission.STATUS_BAR">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity-alias>
         <receiver android:name=".StartWidget" android:exported="false" android:label="@string/widget_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>

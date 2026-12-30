@@ -1,0 +1,1 @@
+Choose Screen sharing → Use snapshots to share screen images a few times a second without repeated prompts. Live video with confirmation remains the default.

@@ -1,0 +1,1 @@
+Hold Power to start Joyride over your current app. Live video asks for confirmation there, and snapshots start in place once enabled.

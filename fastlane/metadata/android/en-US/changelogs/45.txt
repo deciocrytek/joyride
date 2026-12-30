@@ -1,0 +1,1 @@
+Improved Push-to-Talk and Push-to-Mute touch handling on the floating microphone orb so pressing and holding never accidentally drags the orb.

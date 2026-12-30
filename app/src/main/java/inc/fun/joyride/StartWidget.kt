@@ -50,11 +50,12 @@ class StartWidget : AppWidgetProvider() {
 
         internal fun startIntent(context: Context): PendingIntent = checkNotNull(startAction(context).pendingIntent)
 
-        internal fun startAction(context: Context): PendingIntentActivityWrapper {
-            val start = Intent().setClassName(context, "${context.packageName}.WidgetStart")
+        internal fun launchIntent(context: Context): Intent =
+            Intent().setClassName(context, "${context.packageName}.WidgetStart")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            return PendingIntentActivityWrapper(context, 0, start, 0, /* isMutable = */ false)
-        }
+
+        internal fun startAction(context: Context) =
+            PendingIntentActivityWrapper(context, 0, launchIntent(context), 0, /* isMutable = */ false)
 
         internal fun views(context: Context, live: Boolean = SkydiveForeground.active != null): RemoteViews {
             val tap = if (live) null else startIntent(context)

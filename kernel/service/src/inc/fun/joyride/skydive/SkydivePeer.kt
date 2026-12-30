@@ -5,6 +5,7 @@ import android.media.projection.MediaProjection
 import android.os.*
 import android.util.Log
 import inc.`fun`.joyride.ChatLogin
+import inc.`fun`.joyride.R
 import kotlinx.coroutines.*
 import org.webrtc.audio.JavaAudioDeviceModule
 import org.json.JSONObject
@@ -39,12 +40,25 @@ internal class Description : SdpObserver {
     suspend fun await() = withTimeout(10_000) { result.await() }
 }
 
-internal class SkydivePeer(private val owner: SkydiveForeground, private val task: String,
-    private val permission: Intent, private var size: Pair<Int, Int>) : AutoCloseable {
+/** The host decides which pictures are usable and which commands may take effect. */
+internal interface PeerHost {
+    val generation: Long
+    val handshake: Int
+    val muted: Boolean? get() = null
+    fun connected(voice: Boolean) {}
+    fun observe() {}
+    fun canCapture(epoch: Long): Boolean
+    fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean
+    fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit)
+    fun peerEnded(reason: String?, accessDenied: Boolean)
+}
+
+internal class SkydivePeer(private val context: Context, private val owner: PeerHost, private val task: String,
+    private val permission: Intent?, private var size: Pair<Int, Int>) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "Skydive-WebRTC") }.asCoroutineDispatcher()
     private val scope = CoroutineScope(worker + SupervisorJob())
-    private val login = ChatLogin(owner)
+    private val login = ChatLogin(context)
     private val voice = task.isEmpty()
     private val ink = true
     private var egl: EglBase? = null
@@ -56,11 +70,12 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     private var mic: AudioTrack? = null
     private var texture: SurfaceTextureHelper? = null
     private var capture: ScreenCapturerAndroid? = null
+    private var snapshots: Job? = null
     @Volatile private var channel: DataChannel? = null
     @Volatile private var exchange: SkydiveSignaling? = null
     @Volatile private var closed = false
     @Volatile private var live = false
-    private val calls = SkydiveCalls(owner, ::send, ::activate, { outcome ->
+    private val calls = SkydiveCalls(context, ::send, ::activate, { outcome ->
         when (outcome) {
             SkydiveCalls.Outcome.FINISHED -> finish(null)
             SkydiveCalls.Outcome.FAILED -> finish("Session declined or interrupted")
@@ -69,7 +84,7 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         }
     }, owner::dispatch)
     private fun finish(reason: String?, denied: Boolean = false) {
-        main.post { if (!closed) owner.end(reason, accessDenied = denied) }
+        main.post { if (!closed) owner.peerEnded(reason, denied) }
     }
     private fun send(text: String) {
         if (closed) return
@@ -115,9 +130,9 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         scope.launch {
             var stage = "WebRTC"
             try {
-                initialize(owner)
-                val context = EglBase.create().also { egl = it }.eglBaseContext
-                val encoder = SkydiveVideo(context, { owner.generation }, { epoch, stamp, w, h ->
+                initialize(context)
+                val eglContext = EglBase.create().also { egl = it }.eglBaseContext
+                val encoder = SkydiveVideo(eglContext, { owner.generation }, { epoch, stamp, w, h ->
                     if (live && !closed) main.post {
                         if (!closed && owner.frame(epoch, stamp, w, h)) calls.post("frame", JSONObject()
                             .put("input_window", epoch).put("frame_id", stamp).put("input_video_capture_ntp_ms", stamp)
@@ -127,8 +142,8 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                 stage = "H.264"
                 check(encoder.supportedCodecs.isNotEmpty())
                 val builder = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
-                    .setVideoDecoderFactory(HardwareVideoDecoderFactory(context))
-                val device = if (voice) JavaAudioDeviceModule.builder(owner.applicationContext).createAudioDeviceModule() else null
+                    .setVideoDecoderFactory(HardwareVideoDecoderFactory(eglContext))
+                val device = if (voice) JavaAudioDeviceModule.builder(context.applicationContext).createAudioDeviceModule() else null
                 val f = try {
                     if (device != null) builder.setAudioDeviceModule(device)
                     builder.createPeerConnectionFactory()
@@ -210,6 +225,20 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         scope.launch {
             try {
                 if (closed) return@launch
+                if (permission == null) {
+                    val source = ScreenSnapshots(checkNotNull(SkydiveWindows.instance), { owner.generation }, owner::canCapture)
+                    val sink = video!!.capturerObserver
+                    live = true
+                    snapshots = scope.launch {
+                        try {
+                            source.stream(sink) { size }
+                        } catch (e: Exception) {
+                            if (!closed) finish(context.getString(R.string.snapshot_failure))
+                        }
+                    }
+                    main.post { if (!closed) owner.connected(voice) }
+                    return@launch
+                }
                 val capturer = ScreenCapturerAndroid(permission, object : MediaProjection.Callback() {
                     override fun onStop() = finish(null)
                     override fun onCapturedContentResize(width: Int, height: Int) {
@@ -219,7 +248,7 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                 val helper = SurfaceTextureHelper.create("Skydive-screen", egl!!.eglBaseContext)
                 texture = helper
                 val sink = video!!.capturerObserver
-                capturer.initialize(helper, owner, object : CapturerObserver by sink {
+                capturer.initialize(helper, context, object : CapturerObserver by sink {
                     override fun onFrameCaptured(frame: VideoFrame) {
                         if (live && !closed && owner.generation >= 0) sink.onFrameCaptured(frame)
                     }
@@ -232,12 +261,16 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         }
     }
 
-    override fun close() {
+    override fun close() { shutdown() }
+
+    // Timed trials must release the projection before unbinding or starting another peer.
+    internal fun shutdown(): Job {
         closed = true
         live = false
         exchange?.close()
         calls.close()
-        scope.launch {
+        return scope.launch {
+            snapshots?.cancelAndJoin()
             mic?.setEnabled(false)
             pc?.setAudioRecording(false)
             runCatching { capture?.stopCapture() }
@@ -260,7 +293,7 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     companion object {
         private const val USAGE_LIMIT_MESSAGE = "Skydive usage limit reached"
         private var initialized = false
-        @Synchronized private fun initialize(context: Context) {
+        @Synchronized internal fun initialize(context: Context) {
             if (initialized) return
             PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                 .setEnableInternalTracer(false).createInitializationOptions())

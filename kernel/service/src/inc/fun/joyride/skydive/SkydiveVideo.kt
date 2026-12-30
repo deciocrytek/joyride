@@ -66,6 +66,7 @@ internal class SkydiveVideo(context: EglBase.Context,
     val failed: () -> Unit) : VideoEncoderFactory {
     companion object {
         const val MAX_FPS = 30
+        const val MAX_BITRATE = 1_500_000
 
         // Keep the same pixel budget in both orientations and even H.264 dimensions.
         fun captureSize(width: Int, height: Int): Pair<Int, Int> {
@@ -78,7 +79,7 @@ internal class SkydiveVideo(context: EglBase.Context,
         fun configure(sender: RtpSender) {
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            params.encodings.forEach { it.maxBitrateBps = 1_500_000 }
+            params.encodings.forEach { it.maxBitrateBps = MAX_BITRATE }
             if (!sender.setParameters(params)) android.util.Log.w("Joyride", "Using WebRTC default rate control")
         }
     }

@@ -1,0 +1,1 @@
+Removed Local AI and the provider selector. Joyride now uses ChatGPT for all sessions, including those started with the power button, widget or Quick Settings tile.

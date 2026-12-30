@@ -1,0 +1,1 @@
+Joyride recognizes more notification shade and Quick Settings layouts and resumes sharing automatically when Android finishes switching windows.

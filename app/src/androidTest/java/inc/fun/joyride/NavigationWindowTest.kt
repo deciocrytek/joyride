@@ -16,7 +16,9 @@ class NavigationWindowTest {
         assumeFalse(driver.targetContext.getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked)
         val ui = driver.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
         ui.serviceInfo = ui.serviceInfo.apply {
-            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+            // Match Joyride Controls. UI automation includes extra layout nodes by default.
+            flags = (flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()) or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
         fun command(cmd: String) {
@@ -45,6 +47,8 @@ class NavigationWindowTest {
             ui.waitForIdle(600, 3000)
             command("cmd statusbar expand-settings")
             expect("com.android.systemui")
+            command("cmd statusbar collapse")
+            expect("com.android.settings")
         } finally {
             command("cmd statusbar collapse")
             command("input keyevent HOME")

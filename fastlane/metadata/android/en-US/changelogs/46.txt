@@ -1,0 +1,1 @@
+Added a Hide floating mic / Show floating mic option in the menu so you can hide or restore the floating microphone orb anytime.

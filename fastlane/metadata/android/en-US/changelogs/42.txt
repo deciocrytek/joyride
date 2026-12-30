@@ -1,0 +1,1 @@
+Snapshots now target 2.9 FPS. Use Task benchmark to time ChatGPT selecting three moving targets with live sharing and snapshots.

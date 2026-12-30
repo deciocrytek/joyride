@@ -17,8 +17,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
-class SkydiveForeground : android.app.Service() {
+class SkydiveForeground : android.app.Service(), PeerHost {
     companion object {
+        internal const val FROM_ASSISTANT = "from_assistant"
+        internal const val SNAPSHOTS = "screen_snapshots"
+        internal const val SHOW_MIC_ORB = "show_mic_orb"
         private val current = MutableStateFlow<SkydiveForeground?>(null)
         val session = current.asStateFlow()
         val active get() = current.value
@@ -27,17 +30,19 @@ class SkydiveForeground : android.app.Service() {
     private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
         .use { it.readText() }) }
     private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
+    override val handshake get() = transport.getInt("skydiveHandshakeMs")
     private val deadline = Runnable { end("Connection timed out") }
     private val start = SystemClock.elapsedRealtime()
+    private var fromAssistant = false
     private lateinit var ax: SkydiveWindows
     private lateinit var screen: Rect
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
     private var peer: SkydivePeer? = null
     private var microphone: SessionMicrophone? = null
-    internal val muted get() = microphone?.muted
+    override val muted get() = microphone?.muted
     private var target: SkydiveWindows.Target? = null
+    private val retryWindow = Runnable { if (target == null) observe() }
     private var serial = 0L
     private var w = 0
     private var h = 0
@@ -46,7 +51,7 @@ class SkydiveForeground : android.app.Service() {
     private var secondStart = 0L
     private var inSecond = 0
     private var peak = 0
-    @Volatile var generation = -1L
+    @Volatile override var generation = -1L
         private set
     private val locked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
@@ -58,7 +63,17 @@ class SkydiveForeground : android.app.Service() {
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val task = intent?.getStringExtra("task")
         val access = SkydiveWindows.instance
-        if (access == null || task == null || projection == null) { stopSelf(); return START_NOT_STICKY }
+        val snapshots = intent?.action == SNAPSHOTS
+        val authorized = if (snapshots) {
+            task == "" && projection == null && access?.canTakeSnapshots == true &&
+                getSharedPreferences("setup", MODE_PRIVATE).getBoolean(SNAPSHOTS, false) &&
+                !getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked
+        } else projection != null
+        if (access == null || task == null || !authorized) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        fromAssistant = intent.getBooleanExtra(FROM_ASSISTANT, false)
         ax = access
         ax.dismissEndAlert()
         val manager = getSystemService(NotificationManager::class.java)!!
@@ -68,7 +83,14 @@ class SkydiveForeground : android.app.Service() {
             .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
             .setContentIntent(stop).setOngoing(true).build()
         val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+        val video = if (snapshots) 0 else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        try {
+            startForeground(1, note, video or audio)
+        } catch (_: SecurityException) {
+            return startFailed()
+        } catch (_: ForegroundServiceStartNotAllowedException) {
+            return startFailed()
+        }
         microphone = if (task.isEmpty()) SessionMicrophone(
             record = { enabled, applied -> peer?.setRecording(enabled, applied) },
             status = { if (active === this) MainActivity.update(getString(it)) }
@@ -78,11 +100,15 @@ class SkydiveForeground : android.app.Service() {
         try {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
             controls = SkydiveOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"))
+            if (snapshots) controls!!.showSharingBadge()
+            if (microphone != null && getSharedPreferences("setup", MODE_PRIVATE).getBoolean(SHOW_MIC_ORB, true)) {
+                controls!!.showMicOrb(initialMuted = microphone!!.muted) { muted -> microphone?.mute(muted) }
+            }
             gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
-            check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
+            if (!fromAssistant) check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            peer = SkydivePeer(this, this, task, projection, captureSize()).also { it.start() }
             main.postDelayed(deadline, handshake.toLong())
             main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
                 transport.getLong("skydiveCallMs"))
@@ -90,7 +116,14 @@ class SkydiveForeground : android.app.Service() {
         return START_NOT_STICKY
     }
 
-    fun connected(voice: Boolean) {
+    private fun startFailed(): Int {
+        if (fromAssistant) Toast.makeText(this, R.string.start_again, Toast.LENGTH_LONG).show()
+        MainActivity.update(getString(R.string.start_again))
+        stopSelf()
+        return START_NOT_STICKY
+    }
+
+    override fun connected(voice: Boolean) {
         if (active !== this) return
         main.removeCallbacks(deadline)
         controls?.connected(voice)
@@ -99,8 +132,21 @@ class SkydiveForeground : android.app.Service() {
         Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
     }
 
+    internal val isIgnoringOverlayTouch: Boolean get() = controls?.isMicOrbTouched == true
+
     internal fun setMicrophoneMuted(value: Boolean) {
-        if (active === this) microphone?.mute(value)
+        if (active !== this) return
+        microphone?.mute(value)
+        controls?.setMicOrbBaseMuted(value)
+    }
+
+    internal fun setMicOrbVisible(visible: Boolean) {
+        if (active !== this || microphone == null) return
+        if (visible) {
+            controls?.showMicOrb(initialMuted = microphone!!.muted) { muted -> microphone?.mute(muted) }
+        } else {
+            controls?.hideMicOrb()
+        }
     }
 
     private fun captureSize() = SkydiveVideo.captureSize(screen.width(), screen.height())
@@ -110,11 +156,21 @@ class SkydiveForeground : android.app.Service() {
         if (::screen.isInitialized) observe()
     }
 
-    fun observe() {
+    override fun peerEnded(reason: String?, accessDenied: Boolean) = end(reason, accessDenied = accessDenied)
+
+    override fun canCapture(epoch: Long): Boolean {
+        observe()
+        return active === this && generation == epoch
+    }
+
+    override fun observe() {
         if (active !== this) return
         val bounds = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
         val resized = bounds != screen
         val next = runCatching { ax.target() }.getOrNull()
+        // The shade can take focus before its content is available. Both capture
+        // modes pause without a target, so neither can trigger its own recovery.
+        if (next == null && !main.hasCallbacks(retryWindow)) main.postDelayed(retryWindow, 400L)
         if (!resized && target == next) return
         if (resized) {
             // The gesture mapper shares this Rect. Invalidate old coordinates even
@@ -123,6 +179,7 @@ class SkydiveForeground : android.app.Service() {
             w = 0
             h = 0
             peer?.resize(captureSize())
+            controls?.screenResized()
         }
         controls?.targetChanged(next != null)
         target = next
@@ -135,7 +192,7 @@ class SkydiveForeground : android.app.Service() {
         peer?.interrupt()
     }
 
-    fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean {
+    override fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean {
         if (active !== this || epoch != generation || epoch < 0) return false
         // The encoder can still have a picture from the previous orientation queued.
         if ((width > height) != (screen.width() > screen.height())) return false
@@ -154,7 +211,7 @@ class SkydiveForeground : android.app.Service() {
         return true
     }
 
-    fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
+    override fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
         if (active !== this) return done(false)
         if (method == "drag" && p.optString("phase") == "cancel") {
             gesture?.cancel(p.optLong("gesture_id", -1))
@@ -206,9 +263,9 @@ class SkydiveForeground : android.app.Service() {
         if (reason == null && count > 0) StartWidget.sessionCompleted(this)
         if (accessDenied) {
             MainActivity.skydiveDenied()
-            // We sent the user home for startup. Don't interrupt another app
-            // if they moved on while waiting for the server.
-            runCatching {
+            // Only bring Joyride back if we sent the user Home and they're still there.
+            if (fromAssistant) Toast.makeText(this, R.string.skydive_access_title, Toast.LENGTH_LONG).show()
+            else runCatching {
                 val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                 val launcher = packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
                 if (launcher != null && ax.target()?.app == launcher) {

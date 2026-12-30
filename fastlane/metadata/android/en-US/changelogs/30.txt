@@ -1,0 +1,1 @@
+Hold Power again to stop an active or connecting Joyride session without leaving your current app.

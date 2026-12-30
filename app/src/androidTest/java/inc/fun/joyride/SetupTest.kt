@@ -1,5 +1,7 @@
 package inc.`fun`.joyride
 
+import android.app.Activity
+import android.app.Instrumentation
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.ContextWrapper
@@ -7,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.media.projection.MediaProjectionManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.text.Spanned
@@ -30,9 +33,11 @@ import inc.`fun`.joyride.art.SetupView
 import inc.`fun`.joyride.art.WelcomeView
 import inc.`fun`.joyride.art.dp
 import inc.`fun`.joyride.skydive.SkydiveWindows
+import inc.`fun`.joyride.skydive.SkydiveForeground
 import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class SetupTest {
@@ -45,13 +50,13 @@ class SetupTest {
         assumeFalse(account.contains("session"))
         val saved = setup.all
         try {
-            setup.edit().putBoolean("welcomed", welcomed).putBoolean("finished", finished).commit()
+            setup.edit().remove("local_ai").putBoolean("welcomed", welcomed).putBoolean("finished", finished).commit()
             if (signedIn) account.edit().putString("session", "test-only").commit()
             body()
         } finally {
             if (account.getString("session", null) == "test-only") account.edit().remove("session").commit()
             val editor = setup.edit()
-            for (key in listOf("welcomed", "finished", "widget_offer")) {
+            for (key in listOf("local_ai", "local_controls", "welcomed", "finished", "widget_offer", SkydiveForeground.SNAPSHOTS)) {
                 editor.remove(key)
                 (saved[key] as? Boolean)?.let { editor.putBoolean(key, it) }
             }
@@ -77,6 +82,18 @@ class SetupTest {
             SystemClock.sleep(40)
         }
         fail("Never saw $text")
+    }
+
+    @Test fun upgradeWithRetiredProviderUsesChatGptSignIn() = withSetup(true, false) {
+        setup.edit().putBoolean("local_ai", true).putBoolean("local_controls", true).commit()
+        assertEquals("${context.packageName}.WidgetStart", StartWidget.launchIntent(context).component?.className)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { a ->
+                assertEquals(listOf("Sign in with ChatGPT"),
+                    a.controls().filterIsInstance<Button>().map { it.text.toString() }.toList())
+                assertNull(SkydiveForeground.active)
+            }
+        }
     }
 
     @Test fun bottomButtonsAndCaptionBaselinesMatchAcrossPages() {
@@ -244,7 +261,8 @@ class SetupTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { a ->
                 assertTrue(setup.getBoolean("finished", false))
-                assertEquals(1, a.controls().filterIsInstance<Button>().count())
+                assertEquals(listOf("Start"),
+                    a.controls().filterIsInstance<Button>().map { it.text.toString() }.toList())
                 assertTrue(a.controls().none { it is EditText })
                 val start = a.button("Start")
                 assertEquals("Start Joyride with voice", start.contentDescription)
@@ -270,7 +288,8 @@ class SetupTest {
                     val list = WindowInspector.getGlobalWindowViews().asSequence()
                         .flatMap { it.descendants() }.filterIsInstance<ListView>().single { it.isShown }
                     val labels = (0 until list.count).map { (list.getItemAtPosition(it) as MenuItem).title }
-                    assertEquals(listOf("Add Widget to Home", "Add to Quick Settings", "Replay setup",
+                    assertEquals(listOf("Add Widget to Home", "Add to Quick Settings",
+                        "Digital assistant settings", "Screen sharing", "Benchmark", "Task benchmark", "Replay setup",
                         "Switch account or workspace", "Sign out"), labels)
                     val anchor = a.controls().single { it.contentDescription == "More options" }
                     val buttonPosition = IntArray(2).also(anchor::getLocationOnScreen)
@@ -286,6 +305,38 @@ class SetupTest {
         }
     }
 
+    @Test fun snapshotsRequireExplicitConsentAndCanBeDisabled() = withSetup(true, true, true) {
+        val key = SkydiveForeground.SNAPSHOTS
+        setup.edit().remove(key).commit()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            fun choose(action: Int) {
+                scenario.onActivity { a -> a.controls().single { it.contentDescription == "More options" }.performClick() }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity {
+                    val list = WindowInspector.getGlobalWindowViews().asSequence()
+                        .flatMap { it.descendants() }.filterIsInstance<ListView>().single { it.isShown }
+                    val row = (0 until list.count).single { (list.getItemAtPosition(it) as MenuItem).title == "Screen sharing" }
+                    list.performItemClick(list.getChildAt(row), row, list.getItemIdAtPosition(row))
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity {
+                    WindowInspector.getGlobalWindowViews().asSequence().flatMap { it.descendants() }
+                        .filterIsInstance<Button>().single { it.isShown && it.text == context.getString(action) }
+                        .performClick()
+                }
+                instrumentation.waitForIdleSync()
+            }
+            choose(android.R.string.cancel)
+            assertFalse(setup.getBoolean(key, false))
+            choose(R.string.use_snapshots)
+            scenario.recreate()
+            assertTrue(setup.getBoolean(key, false))
+            choose(R.string.ask_each_time)
+            assertFalse(setup.getBoolean(key, false))
+        }
+    }
+
     @Test fun widgetOfferAppearsAtMostOnceAndSkipsExistingWidgets() = withSetup(true, true, true) {
         setup.edit().remove("widget_offer").commit()
         val manager = AppWidgetManager.getInstance(context)
@@ -296,6 +347,87 @@ class SetupTest {
             StartWidget.takeOffer(context, setup))
         StartWidget.sessionCompleted(context)
         assertFalse(StartWidget.takeOffer(context, setup))
+    }
+
+    private fun assistantIntent() = Intent(Intent.ACTION_ASSIST)
+        .setClassName(context, "${context.packageName}.AssistantStart")
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    @Test fun assistantIsDiscoverableAndSystemProtected() {
+        val query = Intent(Intent.ACTION_ASSIST).setPackage(context.packageName)
+        val info = context.packageManager.queryIntentActivities(query, PackageManager.MATCH_DEFAULT_ONLY)
+            .single().activityInfo
+        assertEquals(assistantIntent().component?.className, info.name)
+        assertEquals(AssistantActivity::class.java.name, info.targetActivity)
+        assertTrue(info.exported)
+        assertEquals("android.permission.STATUS_BAR", info.permission)
+        assertNull(info.taskAffinity)
+        assertTrue(info.flags and android.content.pm.ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS != 0)
+        val theme = context.resources.newTheme().apply { applyStyle(info.themeResource, true) }
+        val window = theme.obtainStyledAttributes(intArrayOf(
+            android.R.attr.windowIsTranslucent, android.R.attr.windowNoDisplay))
+        try {
+            assertTrue(window.getBoolean(0, false))
+            assertFalse(window.getBoolean(1, false))
+        } finally { window.recycle() }
+    }
+
+    @Test fun assistantStartsOnceAndCanStartAgainAfterCancellation() = withSetup(true, true, true) {
+        assumeFalse(SkydiveWindows.instance != null)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { it.startActivity(assistantIntent()) }
+            scenario.awaitText("Enable app access")
+            scenario.onActivity { it.button("Skip for now").performClick() }
+            scenario.recreate()
+            scenario.awaitText("Start")
+            scenario.onActivity { it.startActivity(assistantIntent()) }
+            scenario.awaitText("Enable app access")
+        }
+    }
+
+    // On a configured test device, cancel the system dialog without granting screen access.
+    @Test fun configuredAssistantRequestsSharingItselfAndFinishesOnCancel() = withSetup(true, true, true) {
+        assumeTrue(context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED)
+        val driver = InstrumentationRegistry.getInstrumentation()
+        driver.getUiAutomation(android.app.UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        val enabled = android.provider.Settings.Secure.getString(context.contentResolver,
+            android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        val service = android.content.ComponentName(context, SkydiveWindows::class.java)
+        assumeTrue(enabled?.split(':')?.any { android.content.ComponentName.unflattenFromString(it) == service } == true)
+        setup.edit().remove(SkydiveForeground.SNAPSHOTS).commit()
+        val prompt = context.getSystemService(MediaProjectionManager::class.java)!!.createScreenCaptureIntent()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            @Volatile var requester: VoiceActivity? = null
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.component != prompt.component) return null
+                requester = VoiceActivity.visible.value
+                return Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val rebindDeadline = SystemClock.uptimeMillis() + 5000
+            while (SkydiveWindows.instance == null && SystemClock.uptimeMillis() < rebindDeadline)
+                SystemClock.sleep(50)
+            // Instrumentation can force-stop an enabled service until the test device rebinds it.
+            assumeTrue("Requires Joyride Controls bound to this process", SkydiveWindows.instance != null)
+            driver.addMonitor(monitor)
+            try {
+                scenario.onActivity { it.startActivity(assistantIntent()) }
+                val deadline = SystemClock.uptimeMillis() + 5000
+                while (monitor.requester?.isDestroyed != true && SystemClock.uptimeMillis() < deadline)
+                    SystemClock.sleep(50)
+                assertTrue(monitor.requester is AssistantActivity)
+                assertTrue(monitor.requester!!.isDestroyed)
+                assertEquals(1, monitor.hits)
+                assertNull(SkydiveForeground.active)
+            } finally { driver.removeMonitor(monitor) }
+        }
+    }
+
+    @Test fun shortcutFromRecentsDoesNotStart() = withSetup(true, true, true) {
+        val history = StartWidget.launchIntent(context).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+        ActivityScenario.launch<MainActivity>(history).use { it.awaitText("Start") }
     }
 
     @Test fun quickSettingsTileIsDiscoverableAndSystemProtected() {

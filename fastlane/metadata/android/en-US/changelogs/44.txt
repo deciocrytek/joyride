@@ -1,0 +1,1 @@
+Added a draggable frosted floating microphone orb for instant mute, Push-to-Talk, and Push-to-Mute during voice sessions, while Joyride ignores the orb completely.

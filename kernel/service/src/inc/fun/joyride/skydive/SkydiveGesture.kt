@@ -16,6 +16,9 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
     private val main = Handler(Looper.getMainLooper())
     private var held: Touch? = null
     private var lastId = 0L
+    private var activeDispatches = 0
+
+    private fun syncOrbPassThrough() = overlay.setMicOrbPassThrough(held != null || activeDispatches > 0)
 
     private inner class Touch(val id: Long, var x: Float, var y: Float) {
         var stroke = StrokeDescription(at(x, y), 0, 16, true)
@@ -36,6 +39,7 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
         fun clear() {
             main.removeCallbacks(expiry)
             if (held === this) held = null
+            syncOrbPassThrough()
         }
 
         fun release(done: (Boolean) -> Unit) {
@@ -110,16 +114,23 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
     }
 
     private fun dispatch(stroke: StrokeDescription, done: (Boolean) -> Unit) {
+        activeDispatches++
+        syncOrbPassThrough()
+        val finish: (Boolean) -> Unit = { ok ->
+            activeDispatches = maxOf(0, activeDispatches - 1)
+            syncOrbPassThrough()
+            done(ok)
+        }
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val callback = object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription) = done(true)
-            override fun onCancelled(description: GestureDescription) = done(false)
+            override fun onCompleted(description: GestureDescription) = finish(true)
+            override fun onCancelled(description: GestureDescription) = finish(false)
         }
         val accepted = try { ax.dispatchGesture(gesture, callback, main) }
         catch (e: RuntimeException) {
             Log.w("Joyride", "Touch dispatch failed", e)
             false
         }
-        if (!accepted) done(false)
+        if (!accepted) finish(false)
     }
 }

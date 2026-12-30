@@ -1,0 +1,1 @@
+Choose Local AI for on-device Gemini Nano 4 voice and text requests with reviewed screen actions, or OpenAI for live Skydive sessions.

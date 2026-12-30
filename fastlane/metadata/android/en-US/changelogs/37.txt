@@ -1,0 +1,1 @@
+Local AI fixes ML Kit startup in signed builds, shows AICore status for each model, allows screenshots and waits for the next app’s controls to appear after you approve an action.

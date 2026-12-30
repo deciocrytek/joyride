@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
 import android.content.Intent
+import android.graphics.Rect
 import android.os.PowerManager
 import android.text.InputType
 import android.view.View
@@ -18,6 +19,10 @@ class SkydiveWindows : AccessibilityService() {
         var instance: SkydiveWindows? = null
             private set
     }
+    internal val canTakeSnapshots: Boolean
+        get() = ((serviceInfo?.capabilities ?: 0) and
+            android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+
     override fun onServiceConnected() {
         instance = this
         // Restore Joy if Android killed the previous process before the session could end.
@@ -35,8 +40,46 @@ class SkydiveWindows : AccessibilityService() {
     override fun onInterrupt() { SkydiveForeground.active?.end() }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val active = SkydiveForeground.active ?: return
-        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) active.interruptInput()
+        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START && !active.isIgnoringOverlayTouch) {
+            active.interruptInput()
+        }
         active.observe()
+    }
+
+    // Inspect only the narrow System UI window at the top of the default display.
+    // Notification icons can be anonymous ImageViews. Measure visible leaves, not
+    // their containers, which often span the entire available row.
+    internal fun statusBarOccupiedStart(width: Int, height: Int, rtl: Boolean): Int? {
+        val bounds = Rect()
+        return try {
+            val bar = windows.firstOrNull { window ->
+                window.getBoundsInScreen(bounds)
+                window.displayId == 0 && window.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
+                    bounds.top == 0 && bounds.bottom in 1..height && bounds.width() == width
+            } ?: return null
+            val root = bar.root ?: return null
+            if (root.packageName != "com.android.systemui") return null
+            val pending = ArrayDeque<AccessibilityNodeInfo>()
+            pending.add(root)
+            var end = 0
+            var remaining = 64
+            while (pending.isNotEmpty()) {
+                val node = pending.removeFirst()
+                node.getBoundsInScreen(bounds)
+                val start = if (rtl) width - bounds.right else bounds.left
+                if (bounds.isEmpty || bounds.bottom <= 0 || bounds.top >= height || start >= width / 2) continue
+                if (node.childCount == 0 && node.isVisibleToUser) {
+                    end = maxOf(end, if (rtl) width - bounds.left else bounds.right)
+                }
+                if (node.childCount > remaining) return null
+                remaining -= node.childCount
+                for (i in 0 until node.childCount) node.getChild(i)?.let(pending::addLast)
+            }
+            end.takeIf { it > 0 }
+        } catch (_: RuntimeException) {
+            // The window can disappear during rotation or a System UI transition.
+            null
+        }
     }
 
     // The non-interactive pill outlives the foreground session.
@@ -113,21 +156,26 @@ class SkydiveWindows : AccessibilityService() {
 // Match specific panel contents because System UI also owns confirmation dialogs.
 private val systemPanelIds = listOf(
     "notification_stack_scroller", "qs_panel", "quick_settings_panel",
+    "notification_panel", "quick_qs_panel", "quick_settings_container",
+    "shared_notification_container", "expanded_qs_scroll_view",
     "volume_panel_expand_view_contents"
-)
+).map { "com.android.systemui:id/$it" }
+
+internal fun isSystemPanelId(id: String?) =
+    id == "com.android.systemui:id/VolumePanel" || id in systemPanelIds
 
 private fun AccessibilityNodeInfo.isNavigationPanel(): Boolean {
-    if (systemPanelIds.any { findAccessibilityNodeInfosByViewId("com.android.systemui:id/$it").isNotEmpty() })
+    if (systemPanelIds.any { findAccessibilityNodeInfosByViewId(it).isNotEmpty() })
         return true
 
-    // Compose exposes VolumePanel on a virtual node that Android's ID search can miss.
+    // Android's ID search can miss virtual nodes, including the Compose volume panel.
     // Look only near the root so unrelated dialogs never require a full tree walk.
     val pending = ArrayDeque<AccessibilityNodeInfo>()
     pending.add(this)
     var remaining = 24
     while (pending.isNotEmpty()) {
         val node = pending.removeFirst()
-        if (node.viewIdResourceName == "com.android.systemui:id/VolumePanel") return true
+        if (isSystemPanelId(node.viewIdResourceName)) return true
         for (i in 0 until minOf(node.childCount, remaining)) {
             remaining--
             node.getChild(i)?.let(pending::addLast)
